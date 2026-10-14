@@ -1,0 +1,3 @@
+[submodule "ext/verilog-ethernet"]
+	path = ext/verilog-ethernet
+	url = https://github.com/alexforencich/verilog-ethernet.git
