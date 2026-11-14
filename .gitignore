@@ -5,3 +5,10 @@ results.xml
 *.fst
 *.pyc
 .pytest_cache/
+data/
+models/
+diode.db
+sim_build/
+results.xml
+__pycache__/
+*.fst
