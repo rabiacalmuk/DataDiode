@@ -8,6 +8,7 @@
   4) Olayin turunu Random Forest'in cogunluk oyu belirler.
 
 Kullanim: python3 sw/app/detect.py data/test          (data/test.records.csv okur)
+Canli    : python3 sw/app/receiver.py                 (FPGA'den UDP ile gelen kayitlar)
 """
 import sys
 from collections import Counter
@@ -27,31 +28,53 @@ MIN_PACKETS = 20         # bundan az anomali paketi olan grup olay sayilmaz
 
 
 class Detector:
+    """Olay olusturucu. Iki kullanim:
+      * dosyadan: run(df)  -> tum tabloyu isler, sonunda acik olaylari kapatir
+      * canli    : process(df) parca parca cagrilir, close_idle(now_us) sessiz kaynaklarin
+                   olayini kapatir (receiver.py). Acik olaylar parcalar arasinda korunur.
+    """
+
     def __init__(self, model_dir="models"):
         self.lof = joblib.load(Path(model_dir) / "lof.joblib")
         self.rf = joblib.load(Path(model_dir) / "rf.joblib")
+        self.open_ev = {}                               # src_ip -> biriken olay
 
-    def run(self, df: pd.DataFrame):
-        """Kayit tablosunu isle, olay sozluklerini sirayla uret."""
+    def process(self, df: pd.DataFrame):
+        """Bir grup kaydi isle; bu sirada kapanan olaylari sirayla uret."""
+        if df.empty:
+            return
         X = features(df)
         df = df.assign(anom=self.lof.predict(X) == -1, kind=self.rf.predict(X))
-        open_ev = {}                                    # src_ip -> biriken olay
         for r in df[df["anom"]].itertuples():
-            ev = open_ev.get(r.src_ip)
+            ev = self.open_ev.get(r.src_ip)
             if ev and r.ts_us - ev["end_us"] > IDLE_US:
-                yield from self._close(open_ev.pop(r.src_ip))
+                yield from self._close(self.open_ev.pop(r.src_ip))
                 ev = None
             if ev is None:
-                ev = open_ev[r.src_ip] = dict(src_ip=r.src_ip, start_us=r.ts_us, end_us=r.ts_us, packets=0,
-                                              bytes=0, kinds=Counter(), dsts=Counter(), ports=set())
+                ev = self.open_ev[r.src_ip] = dict(src_ip=r.src_ip, start_us=r.ts_us, end_us=r.ts_us, packets=0,
+                                                   bytes=0, kinds=Counter(), dsts=Counter(), ports=set())
             ev["end_us"] = r.ts_us
             ev["packets"] += 1
             ev["bytes"] += r.frame_len
             ev["kinds"][r.kind] += 1
             ev["dsts"][r.dst_ip] += 1
             ev["ports"].add(r.dst_port)
-        for ev in sorted(open_ev.values(), key=lambda e: e["start_us"]):
+
+    def close_idle(self, now_us: int):
+        """Son anomalisinden beri IDLE_US gecen kaynaklarin olaylarini kapat (canli kullanim)."""
+        for ip in [ip for ip, ev in self.open_ev.items() if now_us - ev["end_us"] > IDLE_US]:
+            yield from self._close(self.open_ev.pop(ip))
+
+    def flush(self):
+        """Acik kalan tum olaylari kapat."""
+        for ev in sorted(self.open_ev.values(), key=lambda e: e["start_us"]):
             yield from self._close(ev)
+        self.open_ev.clear()
+
+    def run(self, df: pd.DataFrame):
+        """Kayit tablosunu bastan sona isle, olay sozluklerini sirayla uret."""
+        yield from self.process(df)
+        yield from self.flush()
 
     @staticmethod
     def _close(ev):
