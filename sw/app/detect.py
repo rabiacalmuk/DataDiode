@@ -2,6 +2,11 @@
 """Tespit hatti: ozellik kayitlari -> model -> olaylar -> veritabani.
 
   1) LOF her kayda "normal / anomali" der.
+     Kaynak dogrulamasi: FPGA'nin pencere sayaclari (win_pkts, win_bytes) 10 ms'deki TUM trafigi sayar.
+     Bir saldiri sirasinda ayni penceredeki masum paketler de yuksek deger tasir ve supheli gorunur.
+     Bu yuzden anomali denen kayit, pencere sayaclari SADECE kendi kaynaginin paketleriyle yeniden
+     hesaplanarak bir kez daha sorulur; yine anomaliyse supheli kalir, degilse anomali baska bir
+     kaynagin trafiginden geliyordur ve bu kaynaga yazilmaz.
   2) Anomali kayitlari kaynak IP'ye gore gruplanir; ayni kaynaktan IDLE_US boyunca
      yeni anomali gelmezse olay kapanir. (Tek tek paketler degil, OLAY kaydedilir.)
   3) MIN_PACKETS'ten kucuk gruplar atilir -> tek tuk yanlis alarmlar olay olmaz.
@@ -20,7 +25,7 @@ import pandas as pd
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "ml"))
 sys.path.insert(0, str(ROOT / "app"))
-from train import features          # noqa: E402  (egitimdekiyle AYNI ozellik fonksiyonu)
+from train import features, WINDOW_US   # noqa: E402  (egitimdekiyle AYNI ozellik fonksiyonu ve pencere)
 import store                        # noqa: E402
 
 IDLE_US = 1_000_000      # 1 sn sessizlik -> olay biter
@@ -38,13 +43,39 @@ class Detector:
         self.lof = joblib.load(Path(model_dir) / "lof.joblib")
         self.rf = joblib.load(Path(model_dir) / "rf.joblib")
         self.open_ev = {}                               # src_ip -> biriken olay
+        self.win_id = None                              # kaynak bazli pencere sayaclari (partiler arasi korunur)
+        self.src_pkts, self.src_bytes = {}, {}
+
+    def _source_windows(self, df):
+        """Her kayit icin, ayni 10 ms penceresinde SADECE kendi kaynaginin o ana kadarki paket/bayt sayisi.
+        FPGA'deki win_pkts/win_bytes ile ayni kural (sabit pencere, kayit dahil birikimli)."""
+        pk, by = [], []
+        for ts, src, n in zip(df["ts_us"], df["src_ip"], df["frame_len"]):
+            wid = ts // WINDOW_US
+            if wid != self.win_id:
+                self.win_id = wid
+                self.src_pkts.clear()
+                self.src_bytes.clear()
+            self.src_pkts[src] = self.src_pkts.get(src, 0) + 1
+            self.src_bytes[src] = self.src_bytes.get(src, 0) + n
+            pk.append(self.src_pkts[src])
+            by.append(self.src_bytes[src])
+        return pk, by
+
+    def _anomalous(self, df):
+        X = features(df)
+        anom = self.lof.predict(X) == -1
+        Xs = X.assign(**dict(zip(("win_pkts", "win_bytes"), self._source_windows(df))))
+        if anom.any():                                  # kaynak dogrulamasi (yalnizca supheli kayitlar icin)
+            anom[anom] = self.lof.predict(Xs[anom]) == -1
+        return X, anom
 
     def process(self, df: pd.DataFrame):
         """Bir grup kaydi isle; bu sirada kapanan olaylari sirayla uret."""
         if df.empty:
             return
-        X = features(df)
-        df = df.assign(anom=self.lof.predict(X) == -1, kind=self.rf.predict(X))
+        X, anom = self._anomalous(df)
+        df = df.assign(anom=anom, kind=self.rf.predict(X))
         for r in df[df["anom"]].itertuples():
             ev = self.open_ev.get(r.src_ip)
             if ev and r.ts_us - ev["end_us"] > IDLE_US:
